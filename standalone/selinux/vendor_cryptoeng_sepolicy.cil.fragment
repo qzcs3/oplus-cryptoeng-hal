@@ -1,0 +1,62 @@
+; Reference SELinux CIL fragment for Samsung Galaxy A52s 5G (plat_sepolicy_vers=30.0)
+; Stage into target/vendor/etc/selinux/{vendor_sepolicy.cil,vendor_service_contexts,vendor_file_contexts}
+; ONLY when explicitly approved for vendor.img integration.
+;
+; --- vendor_service_contexts ---
+; vendor.oplus.hardware.cryptoeng.ICryptoeng/default u:object_r:hal_cryptoeng_service:s0
+;
+; --- vendor_file_contexts ---
+; /(vendor|system/vendor|odm)/bin/hw/vendor\.oplus\.hardware\.cryptoeng@1\.0-service u:object_r:hal_cryptoeng_oplus_exec:s0
+; /data/vendor_de/[0-9]+/cryptoeng(/.*)? u:object_r:cryptoeng_data_file:s0
+;
+; --- vendor_sepolicy.cil ---
+; === HAL-M4: OPlus CryptoEng AIDL HAL (V1) ===
+(type hal_cryptoeng_oplus)
+(roletype object_r hal_cryptoeng_oplus)
+(type hal_cryptoeng_oplus_exec)
+(roletype object_r hal_cryptoeng_oplus_exec)
+(type hal_cryptoeng_service)
+(roletype object_r hal_cryptoeng_service)
+(type cryptoeng_data_file)
+(roletype object_r cryptoeng_data_file)
+
+(typeattributeset domain (hal_cryptoeng_oplus))
+(typeattributeset halserverdomain (hal_cryptoeng_oplus))
+(typeattributeset mlstrustedsubject (hal_cryptoeng_oplus))
+(typeattributeset hal_cryptoeng (hal_cryptoeng_oplus))
+(typeattributeset hal_cryptoeng_server (hal_cryptoeng_oplus))
+(typeattributeset hal_cryptoeng_client (system_server_30_0 system_app_30_0 platform_app_30_0 platform_app_36 priv_app_30_0 priv_app_36 untrusted_app_30_0 untrusted_app_34 radio_30_0 bluetooth_30_0 gatekeeperd_30_0 keystore_30_0 shell_30_0))
+(typeattributeset file_type (hal_cryptoeng_oplus_exec cryptoeng_data_file))
+(typeattributeset exec_type (hal_cryptoeng_oplus_exec))
+(typeattributeset vendor_file_type (hal_cryptoeng_oplus_exec))
+(typeattributeset data_file_type (cryptoeng_data_file))
+(typeattributeset hal_service_type (hal_cryptoeng_service))
+(typeattributeset vendor_service (hal_cryptoeng_service))
+(typeattributeset service_manager_type (hal_cryptoeng_service))
+
+; Init domain transition
+(allow init_30_0 hal_cryptoeng_oplus_exec (file (read getattr map execute open)))
+(allow init_30_0 hal_cryptoeng_oplus (process (transition siginh rlimitinh)))
+(dontaudit init_30_0 hal_cryptoeng_oplus (process (noatsecure)))
+(allow hal_cryptoeng_oplus hal_cryptoeng_oplus_exec (file (read getattr map execute open entrypoint)))
+(typetransition init_30_0 hal_cryptoeng_oplus_exec process hal_cryptoeng_oplus)
+
+; ServiceManager & Binder IPC
+(allow hal_cryptoeng_server hal_cryptoeng_service (service_manager (add find)))
+(allow hal_cryptoeng_client hal_cryptoeng_service (service_manager (find)))
+(allow hal_cryptoeng_client hal_cryptoeng_server (binder (call transfer)))
+(allow hal_cryptoeng_server hal_cryptoeng_client (binder (call transfer)))
+(allow hal_cryptoeng_client hal_cryptoeng_server (fd (use)))
+(allow hal_cryptoeng_server hal_cryptoeng_client (fd (use)))
+(allow hal_cryptoeng_server servicemanager_30_0 (binder (call transfer)))
+(allow servicemanager_30_0 hal_cryptoeng_server (binder (call transfer)))
+(allow servicemanager_30_0 hal_cryptoeng_server (dir (search)))
+(allow servicemanager_30_0 hal_cryptoeng_server (file (read open)))
+(allow servicemanager_30_0 hal_cryptoeng_server (process (getattr)))
+
+; Persistent state directory (/data/vendor_de/0/cryptoeng) & Widevine lib check
+(allow hal_cryptoeng_oplus cryptoeng_data_file (dir (ioctl read write create getattr setattr lock open add_name remove_name search)))
+(allow hal_cryptoeng_oplus cryptoeng_data_file (file (ioctl read write create getattr setattr lock append map unlink rename open)))
+(allow hal_cryptoeng_oplus vendor_data_file_30_0 (dir (search)))
+(allow hal_cryptoeng_oplus vendor_file_30_0 (dir (read getattr open search)))
+(allow hal_cryptoeng_oplus vendor_file_30_0 (file (getattr read)))

@@ -1,0 +1,9 @@
+standalone/build/
+standalone/dist/
+*.o
+*.a
+*.so
+*.class
+*.dex
+*.jar
+.DS_Store
