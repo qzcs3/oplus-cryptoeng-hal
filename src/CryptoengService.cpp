@@ -1,5 +1,6 @@
 #include "CryptoengService.h"
 
+#include <android/binder_ibinder.h>
 #include <android/log.h>
 
 #include <utility>
@@ -24,12 +25,13 @@ ndk::ScopedAStatus CryptoengService::cryptoeng_invoke_command(
         return ndk::ScopedAStatus::ok();
     }
 
-    *_aidl_return = core_->invokeCommand(in_in_buf);
+    const uint32_t caller_uid = static_cast<uint32_t>(AIBinder_getCallingUid());
+    *_aidl_return = core_->invokeCommand(in_in_buf, caller_uid);
 
     if (_aidl_return->size() == 4 && oplus_cryptoeng::readLe32(_aidl_return->data()) == 0xFFFFFFFFU) {
         __android_log_print(ANDROID_LOG_DEBUG, kLogTag,
-                            "cryptoeng_invoke_command rejected/unsupported (in_len=%zu)",
-                            in_in_buf.size());
+                            "cryptoeng_invoke_command rejected/unsupported (in_len=%zu uid=%u)",
+                            in_in_buf.size(), caller_uid);
     }
     return ndk::ScopedAStatus::ok();
 }

@@ -23,7 +23,15 @@ bool ensureParentDir(const std::string& file_path) {
     if (slash == std::string::npos || slash == 0) {
         return true;
     }
-    std::string dir = file_path.substr(0, slash);
+    const std::string dir = file_path.substr(0, slash);
+    // Fast-path: check immediate parent directory first so we never call stat() on
+    // ancestor directories like /data, /data/vendor_de, or /data/vendor_de/0 where
+    // hal_cryptoeng_oplus only holds SELinux dir { search } (not getattr).
+    struct stat parent_st {};
+    if (stat(dir.c_str(), &parent_st) == 0 && S_ISDIR(parent_st.st_mode)) {
+        return true;
+    }
+
     size_t pos = 1;
     while (true) {
         pos = dir.find('/', pos);
@@ -324,7 +332,10 @@ bool StateStore::loadLegacyPmsDat(PersistentState* out_state) const {
     return true;
 }
 
-bool StateStore::load(PersistentState* out_state) const {
+bool StateStore::load(PersistentState* out_state, bool* out_migrated) const {
+    if (out_migrated != nullptr) {
+        *out_migrated = false;
+    }
     if (out_state == nullptr) {
         return false;
     }
@@ -342,16 +353,22 @@ bool StateStore::load(PersistentState* out_state) const {
                 const auto expected = hasher.finalize();
                 if (secureEquals(expected.data(), raw.data() + 12, kSha256Size)) {
                     if (deserializePayload(raw.data() + kStateHeaderSize, payload_len, out_state)) {
+                        secureZero(raw.data(), raw.size());
                         return true;
                     }
                 }
             }
         }
+        secureZero(raw.data(), raw.size());
         return false;
     }
 
     // One-time migration from legacy Java mock pms.dat if present.
-    return loadLegacyPmsDat(out_state);
+    const bool migrated = loadLegacyPmsDat(out_state);
+    if (migrated && out_migrated != nullptr) {
+        *out_migrated = true;
+    }
+    return migrated;
 }
 
 bool StateStore::save(const PersistentState& state) const {
@@ -362,7 +379,7 @@ bool StateStore::save(const PersistentState& state) const {
         return false;
     }
 
-    const std::vector<uint8_t> payload = serializePayload(state);
+    std::vector<uint8_t> payload = serializePayload(state);
     std::vector<uint8_t> file_buf;
     file_buf.reserve(kStateHeaderSize + payload.size());
     file_buf.insert(file_buf.end(), kStateMagic, kStateMagic + 4);
@@ -375,10 +392,12 @@ bool StateStore::save(const PersistentState& state) const {
     const auto digest = hasher.finalize();
     file_buf.insert(file_buf.end(), digest.begin(), digest.end());
     file_buf.insert(file_buf.end(), payload.begin(), payload.end());
+    secureZero(payload.data(), payload.size());
 
     const std::string tmp_path = state_path_ + ".tmp";
     const int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
+        secureZero(file_buf.data(), file_buf.size());
         return false;
     }
     (void)fchmod(fd, 0600);
@@ -395,8 +414,10 @@ bool StateStore::save(const PersistentState& state) const {
         }
         close(fd);
         unlink(tmp_path.c_str());
+        secureZero(file_buf.data(), file_buf.size());
         return false;
     }
+    secureZero(file_buf.data(), file_buf.size());
 
     if (fsync(fd) != 0) {
         close(fd);

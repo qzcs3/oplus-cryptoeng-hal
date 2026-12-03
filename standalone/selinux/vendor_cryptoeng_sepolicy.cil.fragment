@@ -25,7 +25,7 @@
 (typeattributeset mlstrustedsubject (hal_cryptoeng_oplus))
 (typeattributeset hal_cryptoeng (hal_cryptoeng_oplus))
 (typeattributeset hal_cryptoeng_server (hal_cryptoeng_oplus))
-(typeattributeset hal_cryptoeng_client (system_server_30_0 system_app_30_0 platform_app_30_0 platform_app_36 priv_app_30_0 priv_app_36 untrusted_app_30_0 untrusted_app_34 radio_30_0 bluetooth_30_0 gatekeeperd_30_0 keystore_30_0 shell_30_0))
+(typeattributeset hal_cryptoeng_client (system_server_30_0 system_app_30_0 platform_app_30_0 priv_app_30_0 radio_30_0 bluetooth_30_0 gatekeeperd_30_0 keystore_30_0 shell_30_0 dumpstate_30_0 hal_charger_oplus))
 (typeattributeset file_type (hal_cryptoeng_oplus_exec cryptoeng_data_file))
 (typeattributeset exec_type (hal_cryptoeng_oplus_exec))
 (typeattributeset vendor_file_type (hal_cryptoeng_oplus_exec))
@@ -44,6 +44,7 @@
 ; ServiceManager & Binder IPC
 (allow hal_cryptoeng_server hal_cryptoeng_service (service_manager (add find)))
 (allow hal_cryptoeng_client hal_cryptoeng_service (service_manager (find)))
+(dontaudit untrusted_app_30_0 hal_cryptoeng_service (service_manager (find)))
 (allow hal_cryptoeng_client hal_cryptoeng_server (binder (call transfer)))
 (allow hal_cryptoeng_server hal_cryptoeng_client (binder (call transfer)))
 (allow hal_cryptoeng_client hal_cryptoeng_server (fd (use)))
@@ -54,9 +55,10 @@
 (allow servicemanager_30_0 hal_cryptoeng_server (file (read open)))
 (allow servicemanager_30_0 hal_cryptoeng_server (process (getattr)))
 
-; Persistent state directory (/data/vendor_de/0/cryptoeng) & Widevine lib check
-(allow hal_cryptoeng_oplus cryptoeng_data_file (dir (ioctl read write create getattr setattr lock open add_name remove_name search)))
+; Persistent state directory (/data/vendor_de/0/cryptoeng), legacy migration, & Widevine lib check
+(allow hal_cryptoeng_oplus cryptoeng_data_file (dir (ioctl read write create getattr setattr lock open add_name remove_name search rmdir)))
 (allow hal_cryptoeng_oplus cryptoeng_data_file (file (ioctl read write create getattr setattr lock append map unlink rename open)))
 (allow hal_cryptoeng_oplus vendor_data_file_30_0 (dir (search)))
+(allow hal_cryptoeng_oplus vendor_data_file_30_0 (file (read getattr open)))
 (allow hal_cryptoeng_oplus vendor_file_30_0 (dir (read getattr open search)))
 (allow hal_cryptoeng_oplus vendor_file_30_0 (file (getattr read)))

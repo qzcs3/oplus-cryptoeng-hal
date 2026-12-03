@@ -46,7 +46,7 @@ struct PmsSlot {
 struct FindMyPhoneRpmb {
     bool moved = true;
     int32_t lock_dead_state = 1;  // 1 = unlocked / normal, 2 = lock-dead
-    uint32_t is_find_phone_open = 0;
+    uint32_t is_find_phone_open = 1;  // 1 = closed/not open (FindMyPhone default), 2 = open
     uint32_t lock_screen_pwd_type = 0;
     std::string account_name;     // empty => unbound (0)
     std::string device_id = "000000000000000";
@@ -82,7 +82,7 @@ public:
     // Loads state from state_path (with SHA-256 integrity verification).
     // Falls back to one-time migration from legacy_pms_path if present.
     // Returns true if existing persisted state was loaded; false if fresh defaults initialized.
-    bool load(PersistentState* out_state) const;
+    bool load(PersistentState* out_state, bool* out_migrated = nullptr) const;
 
     // Atomically serializes state with SHA-256 checksum (tmp + chmod 0600 + fsync + rename).
     bool save(const PersistentState& state) const;

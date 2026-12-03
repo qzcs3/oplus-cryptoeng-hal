@@ -80,6 +80,7 @@ constexpr uint32_t kRsaKeyVersion = 29;
 constexpr uint32_t kIsFindPhoneOpen = 30;
 constexpr uint32_t kScreenUnlockSupportState = 32;
 constexpr uint32_t kLockScreenPwdType = 33;
+constexpr uint32_t kScreenUnlockRetryCountLeft = 36;
 constexpr uint32_t kSalt = 37;
 
 // PMS tags (200-221)

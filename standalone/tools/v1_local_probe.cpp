@@ -159,7 +159,14 @@ void runSuite(const std::shared_ptr<ICryptoeng>& iface, bool mutate_pms) {
               findParam(resp, tag::kAccountName, &m, &st, &val) &&
               st == 0 && val.size() == 4 && readBe32(val.data()) == 0);
 
-    // 4. PMS GET_INFO (4005)
+    resp.clear();
+    check("fmp_2018_unlock_support_has_tag36",
+          iface->cryptoeng_invoke_command(
+                   buildTlv(cmd::kIsSupportUnlockByLockScreenPwd, {}), &resp).isOk() &&
+              findParam(resp, tag::kScreenUnlockRetryCountLeft, &m, &st, &val) &&
+              st == 0 && val.size() == 4 && readBe32(val.data()) == 0);
+
+    // 4. PMS GET_INFO (4005) — both slot 1 and FindMyPhone slot 2 (strict tags <= 210)
     resp.clear();
     check("pms_4005_get_info",
           iface->cryptoeng_invoke_command(
@@ -167,6 +174,14 @@ void runSuite(const std::shared_ptr<ICryptoeng>& iface, bool mutate_pms) {
                    &resp).isOk() &&
               findParam(resp, tag::kPmsHandler, &m, &st, &val) &&
               m == cmd::kPmsGetInfo && st == 0 && val.size() == 8);
+
+    resp.clear();
+    check("pms_4005_slot2_findmyphone_compat",
+          iface->cryptoeng_invoke_command(
+                   buildTlv(cmd::kPmsGetInfo, {u32Param(tag::kPmsType, 2)}), &resp).isOk() &&
+              findParam(resp, tag::kPmsHandler, &m, &st, &val) &&
+              !findParam(resp, tag::kPmsPwdRetryCountLeft, &m, &st, &val) &&
+              m == cmd::kPmsGetInfo && st == 0);
 
     // 5. Full PMS ENROLL -> VERIFY (64B challenge) -> MODIFY -> DELETE round-trip (--local only)
     if (mutate_pms) {

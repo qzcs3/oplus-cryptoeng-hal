@@ -204,6 +204,23 @@ void testPmsLifecycleAndLockout(const std::string& tmpdir) {
     check("pms_init_handler_8b",
           info0.find(tag::kPmsHandler) != nullptr && info0.find(tag::kPmsHandler)->value.size() == 8);
 
+    // 1b. VERIFY on unenrolled slot MUST fail WITHOUT burning retries or triggering lockout!
+    const auto dummy_sha = sha256Str("anything");
+    for (int i = 0; i < 6; ++i) {
+        auto vu = parseResp(core.invokeCommand(buildTlvReq(cmd::kPmsVerify, {
+            u32Param(tag::kPmsType, pms_system::kPrivacyPassword),
+            u32Param(tag::kPmsVerifyType, pms_verify::kPassword),
+            bytesParam(tag::kPmsVerifyBuffer, dummy_sha.data(), 32),
+        })));
+        check("pms_unenrolled_verify_err", vu.valid && vu.status == -1);
+    }
+    auto info_after_un = parseResp(core.invokeCommand(buildTlvReq(cmd::kPmsGetInfo, {
+        u32Param(tag::kPmsType, pms_system::kPrivacyPassword),
+    })));
+    check("pms_unenrolled_retries_preserved",
+          info_after_un.getU32(tag::kPmsPwdRetryCountLeft) == 5 &&
+              info_after_un.getU32(tag::kPmsPwdLockTimeLeft) == 0);
+
     // 2. ENROLL with password + security question + long email (>32 chars split into tag 4 + tag 10)
     const auto pwd_sha = sha256Str("123456");
     const auto ans_sha = sha256Str("fluffy_cat");
@@ -394,10 +411,17 @@ void testPmsLifecycleAndLockout(const std::string& tmpdir) {
         check("persist_verify_new_pwd_ok", vr.valid && vr.status == 0);
 
         // Slot 2 (ScreenLock) must remain independent of Slot 1 (PrivacyPassword)
+        // AND when queried with ONLY tag 201=2 (FindMyPhone isScreenLockGetInfoSuccess),
+        // MUST emit only tags <= 210 (210 & 209) so FindMyPhone's p090g4/a enum parser succeeds!
         auto s2_info = parseResp(reloaded.invokeCommand(buildTlvReq(cmd::kPmsGetInfo, {
             u32Param(tag::kPmsType, pms_system::kScreenLock),
         })));
         check("slot2_independent_unset", s2_info.getU32(tag::kPmsPwdType) == 0);
+        check("slot2_findmyphone_strict_tags",
+              s2_info.valid && s2_info.params.size() == 2 &&
+                  s2_info.find(tag::kPmsPwdType) != nullptr &&
+                  s2_info.find(tag::kPmsHandler) != nullptr &&
+                  s2_info.find(tag::kPmsPwdRetryCountLeft) == nullptr);
 
         // ScreenLock token check (systemType=2, verifyType=8) issues 64-byte challenge
         std::vector<uint8_t> fake_hat(69, 0x42);
@@ -456,33 +480,73 @@ void testFindMyPhoneCustomizeOldPwdAndNative(const std::string& tmpdir) {
           r_acc.valid && r_acc.status == 0 && r_acc.getU32(tag::kAccountName) == 0);
 
     // MOVE_DATA_TO_RPMB (2013) MUST return paramsNum > 0 for FindMyPhone RpmbResultParser
+    // AND passing FindMyPhone's 100-'0' unbound account MUST keep 2014 ACCOUNT_NAME==0
+    // (so Settings isFindPhoneBoundAccount() stays false!) and omit tag 11 from 2016!
     auto r_move = parseResp(core.invokeCommand(buildTlvReq(cmd::kMoveDataToRpmb, {
         u32Param(tag::kLockDeadState, 1),
+        strParam(tag::kAccountName, std::string(100, '0')),
         strParam(tag::kDeviceId, "350000000000001"),
+        strParam(tag::kIsFindPhoneOpen, "1"),
     })));
     check("fmp_move_has_params",
           r_move.valid && r_move.status == 0 && !r_move.params.empty());
 
-    // SET/GET_LOCK_SCREEN_PWD_TYPE (2019/2020)
+    auto r_acc_after_move = parseResp(core.invokeCommand(buildTlvReq(cmd::kGetRpmbValue, {
+        strParam(tag::kAccountName, "PMS_ACCOUNT_NAME"),
+    })));
+    check("fmp_account_still_unbound_0_after_move",
+          r_acc_after_move.valid && r_acc_after_move.status == 0 &&
+              r_acc_after_move.getU32(tag::kAccountName) == 0);
+
+    auto r_all = parseResp(core.invokeCommand(buildTlvReq(cmd::kGetAllRpmbInfo, {})));
+    check("fmp_get_all_omits_unbound_account",
+          r_all.valid && r_all.status == 0 && r_all.params.size() == 5 &&
+              r_all.find(tag::kAccountName) == nullptr &&
+              r_all.find(tag::kDeviceId) != nullptr);
+
+    // IS_SUPPORT_UNLOCK_BY_LOCK_SCREEN_PWD (2018) MUST return BOTH tag 32 AND tag 36
+    auto r_sup = parseResp(core.invokeCommand(
+            buildTlvReq(cmd::kIsSupportUnlockByLockScreenPwd, {})));
+    check("fmp_2018_has_state_and_retry_tags",
+          r_sup.valid && r_sup.status == 0 &&
+              r_sup.getU32(tag::kScreenUnlockSupportState) == 0 &&
+              r_sup.getU32(tag::kScreenUnlockRetryCountLeft) == 0);
+
+    // SET/GET_LOCK_SCREEN_PWD_TYPE (2019/2020): 2019 MUST emit tag 33 (in BOTH Settings & FindMyPhone enums)
     auto r_set = parseResp(core.invokeCommand(buildTlvReq(cmd::kSetLockScreenPwdType, {
         u32Param(tag::kLockScreenPwdType, 2),
     })));
-    check("fmp_set_lock_type_ok", r_set.valid && r_set.status == 0);
+    check("fmp_set_lock_type_ok_tag33",
+          r_set.valid && r_set.status == 0 &&
+              r_set.getU32(tag::kLockScreenPwdType) == 2 &&
+              r_set.find(tag::kResultCode) == nullptr);
     auto r_get = parseResp(core.invokeCommand(buildTlvReq(cmd::kGetLockScreenPwdType, {})));
     check("fmp_get_lock_type_2", r_get.valid && r_get.getU32(tag::kLockScreenPwdType) == 2);
 
-    // Customize 510-byte block (5011 / 5012)
+    // Customize 510-byte block (5011 / 5012) + UID defense-in-depth
     std::vector<uint8_t> block(kCustomizeBlockSize, 0);
     block[0] = 'E';
     block[1] = 'N';
     block[2] = 'C';
     block[3] = 'U';
     block[509] = 0xAB;
+    auto c_w_denied = parseResp(core.invokeCommand(buildTlvReq(cmd::kRpmbWriteCustomizeMsg, {
+        bytesParam(tag::kCustomizeWriteData, block.data(), block.size()),
+    }), /*caller_uid=*/10236));
+    check("customize_write_non_system_denied", c_w_denied.valid && c_w_denied.status == -1);
+    auto c_r_denied = parseResp(core.invokeCommand(
+            buildTlvReq(cmd::kRpmbReadCustomizeMsg, {}), /*caller_uid=*/10236));
+    check("customize_read_non_system_denied", c_r_denied.valid && c_r_denied.status == -1);
+    auto reset_denied = parseResp(core.invokeCommand(
+            buildTlvReq(cmd::kPmsResetAllData, {}), /*caller_uid=*/10236));
+    check("pms_reset_all_non_system_denied", reset_denied.valid && reset_denied.status == -1);
+
     auto c_w = parseResp(core.invokeCommand(buildTlvReq(cmd::kRpmbWriteCustomizeMsg, {
         bytesParam(tag::kCustomizeWriteData, block.data(), block.size()),
-    })));
+    }), /*caller_uid=*/1000));
     check("customize_write_ok", c_w.valid && c_w.status == 0);
-    auto c_r = parseResp(core.invokeCommand(buildTlvReq(cmd::kRpmbReadCustomizeMsg, {})));
+    auto c_r = parseResp(core.invokeCommand(
+            buildTlvReq(cmd::kRpmbReadCustomizeMsg, {}), /*caller_uid=*/1000));
     check("customize_read_roundtrip",
           c_r.valid && c_r.status == 0 &&
               c_r.find(tag::kCustomizeReadData) != nullptr &&
@@ -513,6 +577,24 @@ void testFindMyPhoneCustomizeOldPwdAndNative(const std::string& tmpdir) {
               v_ok.getU32(tag::kOldPwdTryRemainingCount) == 5 &&
               v_ok.getU32(tag::kOldPasswordType) == 2);
 
+    // Wrong old password in 13002 MUST return validity=0 without current_pwd_buf (so Settings
+    // returns createNone() and invokes 13005 to decrement once — never wiping on first typo!)
+    auto ret_wrong = parseResp(core.invokeCommand(buildTlvReq(cmd::kTaRetrievePasswordByOldPwd, {
+        u32Param(tag::kPwdUserId, 0),
+        strParam(tag::kOldPwdBuffer, "999999"),
+    })));
+    check("oldpwd_retrieve_wrong_keeps_valid_no_pwd",
+          ret_wrong.valid && ret_wrong.getU32(tag::kResultValidity) == 0 &&
+              ret_wrong.find(tag::kCurrentPasswordBuffer) == nullptr);
+
+    auto notify_fail = parseResp(core.invokeCommand(buildTlvReq(cmd::kTaPasswordVerifyResult, {
+        u32Param(tag::kPwdUserId, 0),
+        u32Param(tag::kVerifyOldPwdResult, 1),
+    })));
+    check("oldpwd_notify_fail_decrements_to_4",
+          notify_fail.valid && notify_fail.getU32(tag::kOldPwdTryRemainingCount) == 4);
+
+    // Correct old password still retrieves current password after 1 failed attempt
     auto ret_ok = parseResp(core.invokeCommand(buildTlvReq(cmd::kTaRetrievePasswordByOldPwd, {
         u32Param(tag::kPwdUserId, 0),
         strParam(tag::kOldPwdBuffer, "111111"),
@@ -523,6 +605,14 @@ void testFindMyPhoneCustomizeOldPwdAndNative(const std::string& tmpdir) {
               ret_ok.find(tag::kCurrentPasswordBuffer) != nullptr &&
               std::string(ret_ok.find(tag::kCurrentPasswordBuffer)->value.begin(),
                           ret_ok.find(tag::kCurrentPasswordBuffer)->value.end()) == "222222");
+
+    // Expired (>72h) returns validity=1
+    fake_now += kOldPwdValiditySec + 10;
+    auto ret_exp = parseResp(core.invokeCommand(buildTlvReq(cmd::kTaRetrievePasswordByOldPwd, {
+        u32Param(tag::kPwdUserId, 0),
+        strParam(tag::kOldPwdBuffer, "111111"),
+    })));
+    check("oldpwd_expired_invalid", ret_exp.valid && ret_exp.getU32(tag::kResultValidity) == 1);
 
     auto del_old = parseResp(core.invokeCommand(buildTlvReq(cmd::kTaDeleteOldPassword, {
         u32Param(tag::kPwdUserId, 0),
@@ -605,6 +695,7 @@ void testCorruptionAndLegacyMigration(const std::string& tmpdir) {
     opts.state_path = new_path;
     opts.legacy_pms_path = legacy_path;
     CryptoengCore migrated(opts);
+    check("legacy_migration_persisted_immediately", access(new_path.c_str(), F_OK) == 0);
     auto v_leg = parseResp(migrated.invokeCommand(buildTlvReq(cmd::kPmsVerify, {
         u32Param(tag::kPmsType, pms_system::kPrivacyPassword),
         u32Param(tag::kPmsVerifyType, pms_verify::kPassword),

@@ -34,6 +34,19 @@ bool isValidPwdQuality(uint32_t q) {
     return q >= 1 && q <= 5;
 }
 
+bool isUnboundAccountName(const std::string& s) {
+    for (char c : s) {
+        if (c != '0' && c != '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isSystemOrRootUid(uint32_t uid) {
+    return uid == 0 || uid == 1000;
+}
+
 }  // namespace
 
 CryptoengCore::CryptoengCore(CoreOptions options)
@@ -44,8 +57,9 @@ CryptoengCore::CryptoengCore(CoreOptions options)
     }
 
     bool loaded = false;
+    bool migrated = false;
     if (options_.persist_enabled) {
-        loaded = store_.load(&state_);
+        loaded = store_.load(&state_, &migrated);
     }
 
     if (!loaded) {
@@ -58,8 +72,13 @@ CryptoengCore::CryptoengCore(CoreOptions options)
             (void)store_.save(state_);
         }
     } else {
-        // Ensure handlers are initialized if migrating or loading older data.
-        bool dirty = false;
+        // Ensure handlers are initialized and unbound sentinel normalized on load/migration.
+        bool dirty = migrated;
+        if (!state_.find_my_phone.account_name.empty() &&
+            isUnboundAccountName(state_.find_my_phone.account_name)) {
+            state_.find_my_phone.account_name.clear();
+            dirty = true;
+        }
         for (int i = 0; i < 2; ++i) {
             bool all_zero = true;
             for (uint8_t b : state_.pms_slots[i].handler) {
@@ -195,7 +214,8 @@ bool CryptoengCore::validateChallengeLocked(const PmsSlot& slot,
     return secureEquals(ch->value.data(), slot.active_challenge.data(), kChallengeSize);
 }
 
-std::vector<uint8_t> CryptoengCore::invokeCommand(const std::vector<uint8_t>& in_buf) {
+std::vector<uint8_t> CryptoengCore::invokeCommand(const std::vector<uint8_t>& in_buf,
+                                                  uint32_t caller_uid) {
     if (in_buf.size() < 4 || in_buf.size() > kMaxCommandBufferSize) {
         return buildNativeLeResponse(-1);
     }
@@ -217,7 +237,7 @@ std::vector<uint8_t> CryptoengCore::invokeCommand(const std::vector<uint8_t>& in
             TlvResponseBuilder err(be_cmd, -1);
             return err.build();
         }
-        return handleTlvCommandLocked(req);
+        return handleTlvCommandLocked(req, caller_uid);
     }
 
     // Fallback for BE-encoded native commands (< 12 bytes, matching donor dual-endian check).
@@ -279,7 +299,8 @@ std::vector<uint8_t> CryptoengCore::handleNativeCommandLocked(
 // ---------------------------------------------------------------------------
 // Standard Big-Endian TLV Dispatcher
 // ---------------------------------------------------------------------------
-std::vector<uint8_t> CryptoengCore::handleTlvCommandLocked(const TlvRequest& req) {
+std::vector<uint8_t> CryptoengCore::handleTlvCommandLocked(const TlvRequest& req,
+                                                           uint32_t caller_uid) {
     switch (req.method_type) {
         // Group A: PMS (Privacy Password & Screen Lock)
         case cmd::kPmsEnroll:
@@ -296,6 +317,9 @@ std::vector<uint8_t> CryptoengCore::handleTlvCommandLocked(const TlvRequest& req
             // Requires proprietary OPlus cloud RSA private key in TrustZone TA.
             return TlvResponseBuilder(req.method_type, -1).build();
         case cmd::kPmsResetAllData:
+            if (!isSystemOrRootUid(caller_uid)) {
+                return TlvResponseBuilder(req.method_type, -1).build();
+            }
             return handlePmsResetAllLocked(req);
 
         // Group B: FindMyPhone & LockScreen RPMB
@@ -308,8 +332,10 @@ std::vector<uint8_t> CryptoengCore::handleTlvCommandLocked(const TlvRequest& req
         case cmd::kGetAllRpmbInfo:
             return handleGetAllRpmbInfoLocked(req);
         case cmd::kIsSupportUnlockByLockScreenPwd: {
+            // FindMyPhone p076f4/e.java requires BOTH tag 32 and tag 36 in the response.
             TlvResponseBuilder resp(req.method_type, 0);
             resp.addBeU32(tag::kScreenUnlockSupportState, 0);
+            resp.addBeU32(tag::kScreenUnlockRetryCountLeft, 0);
             return resp.build();
         }
         case cmd::kSetLockScreenPwdType:
@@ -319,10 +345,16 @@ std::vector<uint8_t> CryptoengCore::handleTlvCommandLocked(const TlvRequest& req
         case cmd::kGetSalt:
             return handleGetSaltLocked(req);
 
-        // Group C: OPlus Customize RPMB Storage
+        // Group C: OPlus Customize RPMB Storage (system_server uid=1000 / root only)
         case cmd::kRpmbWriteCustomizeMsg:
+            if (!isSystemOrRootUid(caller_uid)) {
+                return TlvResponseBuilder(req.method_type, -1).build();
+            }
             return handleWriteCustomizeMsgLocked(req);
         case cmd::kRpmbReadCustomizeMsg:
+            if (!isSystemOrRootUid(caller_uid)) {
+                return TlvResponseBuilder(req.method_type, -1).build();
+            }
             return handleReadCustomizeMsgLocked(req);
 
         // Group D: Screen Lock Old-Password Retrieve
@@ -425,6 +457,11 @@ std::vector<uint8_t> CryptoengCore::handlePmsVerifyLocked(const TlvRequest& req)
 
     const bool is_secq = (verify_type == pms_verify::kSecureQuestion);
     if (!is_secq && verify_type != pms_verify::kPassword) {
+        return TlvResponseBuilder(req.method_type, -1).build();
+    }
+
+    // Do not decrement retries or lock out an unenrolled slot.
+    if ((is_secq && !slot.has_answer_hash) || (!is_secq && !slot.has_pwd_hash)) {
         return TlvResponseBuilder(req.method_type, -1).build();
     }
 
@@ -586,6 +623,8 @@ std::vector<uint8_t> CryptoengCore::handlePmsDeleteLocked(const TlvRequest& req)
 std::vector<uint8_t> CryptoengCore::handlePmsGetInfoLocked(const TlvRequest& req) {
     const int64_t now = nowSec();
     const uint32_t sys_type = req.findBeU32(tag::kPmsType).value_or(pms_system::kPrivacyPassword);
+    const bool has_hide_email = (req.find(tag::kPmsHideEmail) != nullptr);
+    const bool has_secure_rules = (req.find(tag::kPmsLatestSecureRules) != nullptr);
     const uint32_t hide_email = req.findBeU32(tag::kPmsHideEmail).value_or(1);
 
     PmsSlot& slot = selectSlotLocked(sys_type);
@@ -594,14 +633,21 @@ std::vector<uint8_t> CryptoengCore::handlePmsGetInfoLocked(const TlvRequest& req
     TlvResponseBuilder resp(req.method_type, 0);
     resp.addBeU32(tag::kPmsPwdType, slot.pwd_type);
     resp.addBytes(tag::kPmsHandler, slot.handler.data(), slot.handler.size());
-    resp.addBeU32(tag::kPmsPwdRetryCountLeft, slot.pwd_retry_left);
-    resp.addBeU32(tag::kPmsPwdLockTimeLeft, remainingLockSec(slot.pwd_lockout_until, now));
-    resp.addBeU32(tag::kPmsSecQRetryCountLeft, slot.secq_retry_left);
-    resp.addBeU32(tag::kPmsSecQLockTimeLeft, remainingLockSec(slot.secq_lockout_until, now));
 
-    if (!slot.email.empty()) {
-        const std::string out_email = (hide_email != 0) ? maskEmail(slot.email) : slot.email;
-        resp.addString(tag::kPmsHideEmail, out_email);
+    // FindMyPhone isScreenLockGetInfoSuccess (systemType=2, no tag 217/221) uses a strict
+    // enum parser (p090g4/a) that rejects tags > 210 (such as 211/212/219/220).
+    // Only emit extended PrivacyPasswordController metadata for PrivacyPassword (slot 1)
+    // or when explicitly requested via tag 217 / tag 221.
+    if (sys_type != pms_system::kScreenLock || has_hide_email || has_secure_rules) {
+        resp.addBeU32(tag::kPmsPwdRetryCountLeft, slot.pwd_retry_left);
+        resp.addBeU32(tag::kPmsPwdLockTimeLeft, remainingLockSec(slot.pwd_lockout_until, now));
+        resp.addBeU32(tag::kPmsSecQRetryCountLeft, slot.secq_retry_left);
+        resp.addBeU32(tag::kPmsSecQLockTimeLeft, remainingLockSec(slot.secq_lockout_until, now));
+
+        if (!slot.email.empty()) {
+            const std::string out_email = (hide_email != 0) ? maskEmail(slot.email) : slot.email;
+            resp.addString(tag::kPmsHideEmail, out_email);
+        }
     }
     return resp.build();
 }
@@ -637,7 +683,13 @@ std::vector<uint8_t> CryptoengCore::handleMoveDataToRpmbLocked(const TlvRequest&
         f.lock_dead_state = static_cast<int32_t>(*v);
     }
     if (auto s = req.findString(tag::kAccountName); s.has_value()) {
-        f.account_name = s->substr(0, 128);
+        // FindMyPhone RpmbCoreUtil.h() passes 100 ASCII '0's as its default unbound account;
+        // normalize all-'0'/all-NUL values to empty so Settings isFindPhoneBoundAccount() stays false.
+        if (isUnboundAccountName(*s)) {
+            f.account_name.clear();
+        } else {
+            f.account_name = s->substr(0, 128);
+        }
     }
     if (auto s = req.findString(tag::kDeviceId); s.has_value()) {
         f.device_id = s->substr(0, 64);
@@ -682,7 +734,7 @@ std::vector<uint8_t> CryptoengCore::handleGetRpmbValueLocked(const TlvRequest& r
                 added = true;
                 break;
             case tag::kAccountName:
-                if (f.account_name.empty()) {
+                if (isUnboundAccountName(f.account_name)) {
                     // Unbound: 4-byte BE 0 => ScreenLockResetController.isFindPhoneBoundAccount() == false.
                     resp.addBeU32(tag::kAccountName, 0);
                 } else {
@@ -738,9 +790,8 @@ std::vector<uint8_t> CryptoengCore::handleGetAllRpmbInfoLocked(const TlvRequest&
     const FindMyPhoneRpmb& f = state_.find_my_phone;
     TlvResponseBuilder resp(req.method_type, 0);
     resp.addBeU32(tag::kLockDeadState, static_cast<uint32_t>(f.lock_dead_state));
-    if (f.account_name.empty()) {
-        resp.addBeU32(tag::kAccountName, 0);
-    } else {
+    // Omit ACCOUNT_NAME when unbound so FindMyPhone r.n() decodes null -> "" (not "\0\0\0\0").
+    if (!isUnboundAccountName(f.account_name)) {
         resp.addString(tag::kAccountName, f.account_name);
     }
     resp.addString(tag::kDeviceId, f.device_id);
@@ -757,8 +808,10 @@ std::vector<uint8_t> CryptoengCore::handleSetLockScreenPwdTypeLocked(const TlvRe
     }
     state_.find_my_phone.lock_screen_pwd_type = *pwd_type;
     saveLocked();
+    // Emit tag 33 (PMS_LOCK_SCREEN_PWD_T / LOCK_SCREEN_PWD_TYPE), which exists in BOTH
+    // Settings MethodParamType and FindMyPhone p090g4/a (tag 27 is absent from Settings).
     TlvResponseBuilder resp(req.method_type, 0);
-    resp.addBeU32(tag::kResultCode, 0);
+    resp.addBeU32(tag::kLockScreenPwdType, *pwd_type);
     return resp.build();
 }
 
@@ -860,23 +913,29 @@ std::vector<uint8_t> CryptoengCore::handleRetrieveByOldPasswordLocked(const TlvR
         }
     }
 
-    if (entry == nullptr || old_buf == nullptr || entry->remaining_tries == 0 ||
-        (now - entry->stored_epoch_sec) > kOldPwdValiditySec) {
+    if (entry == nullptr || entry->remaining_tries == 0) {
+        TlvResponseBuilder resp(req.method_type, 0);
+        resp.addBeU32(tag::kResultValidity, 1);
+        return resp.build();
+    }
+    const int64_t elapsed = (now >= entry->stored_epoch_sec) ? (now - entry->stored_epoch_sec) : 0;
+    if (elapsed >= kOldPwdValiditySec) {
         TlvResponseBuilder resp(req.method_type, 0);
         resp.addBeU32(tag::kResultValidity, 1);
         return resp.build();
     }
 
-    const bool matched = (old_buf->value.size() == entry->old_pwd_buf.size()) &&
+    const bool matched = (old_buf != nullptr) &&
+                         (old_buf->value.size() == entry->old_pwd_buf.size()) &&
                          secureEquals(old_buf->value.data(), entry->old_pwd_buf.data(),
                                       entry->old_pwd_buf.size());
     if (!matched) {
-        if (entry->remaining_tries > 0) {
-            --entry->remaining_tries;
-        }
-        saveLocked();
+        // Return validity=0 with no password buffer so ScreenLockResetController returns
+        // LockscreenCredential.createNone() and ConfirmLockPasswordFragment invokes
+        // TA_CMD_PASSWORD_VERIFY_RESULT (13005) to decrement remaining_tries once
+        // (returning validity=1 would immediately wipe the old-password record on first typo).
         TlvResponseBuilder resp(req.method_type, 0);
-        resp.addBeU32(tag::kResultValidity, 1);
+        resp.addBeU32(tag::kResultValidity, 0);
         return resp.build();
     }
 

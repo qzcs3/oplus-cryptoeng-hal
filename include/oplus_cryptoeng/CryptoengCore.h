@@ -25,7 +25,9 @@ public:
 
     // Entry point matching ICryptoeng::cryptoeng_invoke_command(in_buf).
     // Always returns a non-empty response buffer (4-byte 0xFFFFFFFF on fatal/invalid input).
-    std::vector<uint8_t> invokeCommand(const std::vector<uint8_t>& in_buf);
+    // caller_uid defaults to 0 (root) for host tests / direct callers; Binder passes calling UID.
+    std::vector<uint8_t> invokeCommand(const std::vector<uint8_t>& in_buf,
+                                       uint32_t caller_uid = 0);
 
     // Mask email address (e.g., "alice@example.com" -> "a***e@example.com").
     static std::string maskEmail(const std::string& email);
@@ -42,7 +44,7 @@ private:
                                                    uint32_t cmd_id);
 
     // Standard BE TLV commands (cmdId > 100)
-    std::vector<uint8_t> handleTlvCommandLocked(const TlvRequest& req);
+    std::vector<uint8_t> handleTlvCommandLocked(const TlvRequest& req, uint32_t caller_uid);
 
     // Group A: PMS (4001-4007)
     std::vector<uint8_t> handlePmsEnrollLocked(const TlvRequest& req);
